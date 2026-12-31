@@ -33,7 +33,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   directory and renamed into place, so an existing symlink at the output path is
   replaced rather than written through.
 - The temporary file is created with `O_EXCL` under a random name, so an existing
-  file or symlink at that name is never opened. Its mode is `0666`, so the OS applies
+  file or symlink at that name is never opened. For a new output its mode is `0666`, so the OS applies
   the umask as it does for any new file. The process umask is never read or changed.
   An existing regular file at the output path keeps its mode.
 - Header strings (device, author, date, duration) and error messages are printed with
@@ -52,7 +52,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Behavior change:** `-b` accepts only the bitrates MP3 defines at 44.1 kHz. Other
   values used to be rounded by the encoder or fail after decoding.
 - **Behavior change:** folder mode matches the `.DS2` extension in any letter case and
-  skips hidden files.
+  skips files whose name starts with a dot.
 - Dates that are unset or impossible are left out of the output and the MP3 tags.
 - **Behavior change:** block-header frame counts above what the payload can hold
   are clamped to the payload, with a warning. Valid files decode byte-identically.
@@ -67,7 +67,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `--codebook-dir` was ignored for QP files.
 - Folders with `[` or `]` in their name were reported as empty.
 - A long corrupt stretch could silence or distort the rest of a recording. The decoder
-  now resets itself and continues.
+  now resets itself when its filter diverges, so the audio after the damage recovers.
 - An error while writing ID3 tags could leave a damaged MP3 in place of a good one.
 - A QP file that declares too many frames no longer gets an extra frame of made-up audio
   when its payload ends exactly on a frame boundary.

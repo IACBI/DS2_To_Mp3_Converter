@@ -82,8 +82,9 @@ def output_path_for(ds2_path: str, output_dir: str, wav: bool = False) -> str:
 
 
 def _file_identity(path: str) -> Optional[Tuple[int, int]]:
+    """Identify the directory entry at path. A symlink counts as itself, not its target."""
     try:
-        st = os.stat(path)
+        st = os.lstat(path)
     except OSError:
         return None
     return st.st_dev, st.st_ino
@@ -268,7 +269,8 @@ def run(args: argparse.Namespace, ui: Console) -> int:
         ui.line()
         label = f"{i:>{len(str(total))}}/{total}" if total > 1 else ''
         output_path = output_path_for(ds2_path, output_dir, args.wav)
-        if _file_identity(output_path) in written:
+        identity = _file_identity(output_path)
+        if identity is not None and identity in written:
             # a.DS2 next to a.ds2, or names that differ only in case when the output
             # folder is on a case-insensitive filesystem
             ui.status('fail', f"{os.path.basename(ds2_path)}: skipped, another file in this "
@@ -298,28 +300,30 @@ def run(args: argparse.Namespace, ui: Console) -> int:
 
 def main() -> None:
     use_lenient_console_streams()
-    args = build_parser().parse_args()
-
-    theme = args.theme or os.environ.get(THEME_VARIABLE) or AUTO_THEME
-    known = theme == AUTO_THEME or theme in THEMES
-    ui = Console.detect(theme if known else AUTO_THEME, animate=not args.no_animation)
-    if not known:
-        ui.status('warn', f"Unknown {THEME_VARIABLE} '{theme}', using {AUTO_THEME}")
-
+    ui = Console.detect()
+    code = 1
     try:
-        code = run(args, ui)
-    except KeyboardInterrupt:
-        ui.line()
-        ui.status('warn', 'Cancelled')
-        code = 130
-    except OSError as e:
         try:
+            args = build_parser().parse_args()
+            theme = args.theme or os.environ.get(THEME_VARIABLE) or AUTO_THEME
+            known = theme == AUTO_THEME or theme in THEMES
+            ui = Console.detect(theme if known else AUTO_THEME, animate=not args.no_animation)
+            if not known:
+                ui.status('warn', f"Unknown {THEME_VARIABLE} '{theme}', using {AUTO_THEME}")
+            code = run(args, ui)
+        except SystemExit as e:  # argparse: --help, --themes and invalid arguments
+            code = e.code if isinstance(e.code, int) else 0
+        except KeyboardInterrupt:
+            code = 130
+            ui.line()
+            ui.status('warn', 'Cancelled')
+        except OSError as e:
             ui.status('fail', str(e))
-        except OSError:
-            # The reader of a pipe went away (EPIPE, or EINVAL on Windows). Python would
-            # fail once more when it flushes stdout at exit, so stdout is redirected.
-            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        code = 1
+        sys.stdout.flush()
+    except OSError:
+        # The reader of a pipe went away (EPIPE, or EINVAL on Windows). Python would
+        # fail once more when it flushes stdout at exit, so stdout is redirected.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
     sys.exit(code)
 
 
