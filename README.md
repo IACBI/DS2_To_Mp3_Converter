@@ -32,7 +32,7 @@ The codec was reverse-engineered by the [hirparak/dss-codec](https://github.com/
 ### Requirements
 
 - Python 3.12 or newer. CI runs the tests on Python 3.12, 3.13 and 3.14, on Ubuntu and Windows.
-- Runtime dependencies, pinned in `requirements.txt`: numpy 2.5.5, lameenc 1.9.0 and mutagen 1.48.1.
+- Runtime dependencies, pinned with hashes in `requirements.txt`: numpy 2.5.5, lameenc 1.9.0 and mutagen 1.48.1.
 
 ### Installation
 
@@ -130,7 +130,7 @@ Codec, [hirparak/dss-codec](https://github.com/hirparak/dss-codec) projesinde te
 ### Gereksinimler
 
 - Python 3.12 veya daha yeni bir sürüm. CI, testleri Ubuntu ve Windows üzerinde Python 3.12, 3.13 ve 3.14 ile çalıştırır.
-- Çalışma zamanı bağımlılıkları `requirements.txt` içinde sabitlenmiştir: numpy 2.5.5, lameenc 1.9.0 ve mutagen 1.48.1.
+- Çalışma zamanı bağımlılıkları `requirements.txt` içinde hash değerleriyle sabitlenmiştir: numpy 2.5.5, lameenc 1.9.0 ve mutagen 1.48.1.
 
 ### Kurulum
 
