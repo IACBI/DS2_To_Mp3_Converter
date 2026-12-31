@@ -351,16 +351,10 @@ def _sp_packet_bytes(total_frames: int, first_swap: int) -> int:
 
 
 def _sp_frames_supported(available_bytes: int, first_swap: int) -> int:
-    # One trailing partial frame is tolerated because the decoder zero-fills it.
-    limit = available_bytes + DSS_SP_PACKET_SIZE
-    lo, hi = 0, limit
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if _sp_packet_bytes(mid, first_swap) <= limit:
-            lo = mid
-        else:
-            hi = mid - 1
-    return lo
+    # A trailing partial frame counts, because the decoder zero-fills it.
+    pairs, rest = divmod(available_bytes, 2 * DSS_SP_PACKET_SIZE - 2)
+    first_size = DSS_SP_PACKET_SIZE - 2 if first_swap else DSS_SP_PACKET_SIZE
+    return 2 * pairs + (rest > 0) + (rest > first_size)
 
 
 def _qp_frames_supported(available_bytes: int) -> int:

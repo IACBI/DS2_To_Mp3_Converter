@@ -108,10 +108,22 @@ def test_qp_clamp_warns_once_when_decoder_starts_in_other_mode(tmp_path, capsys)
 def test_sp_supported_frames_is_the_largest_count_that_fits():
     for first_swap in (0, 1):
         for available in range(0, 300):
-            limit = available + dec.DSS_SP_PACKET_SIZE
-            expected = max(n for n in range(0, 200) if dec._sp_packet_bytes(n, first_swap) <= limit)
+            # The last frame may be partial, but at least one of its bytes must exist.
+            expected = max(n for n in range(0, 200)
+                           if n == 0 or dec._sp_packet_bytes(n - 1, first_swap) < available)
 
             assert dec._sp_frames_supported(available, first_swap) == expected
+
+
+@pytest.mark.parametrize("first_swap", [0, 1])
+def test_sp_adds_no_frame_when_the_payload_ends_on_a_frame_boundary(first_swap):
+    # 41 blocks hold 20746 payload bytes, which is exactly 253 pairs of 40 + 42 bytes.
+    data = make_ds2([(255, random_payload(i)) for i in range(41)], SP_FORMAT,
+                    first_block_byte0=first_swap << 7)
+
+    frames, total, _ = dec.demux_ds2(data)
+
+    assert len(frames) == total == 506
 
 
 def test_duration_cap_rejects_long_audio(tmp_path, monkeypatch):
