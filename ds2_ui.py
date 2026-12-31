@@ -13,6 +13,7 @@ import math
 import os
 import shutil
 import sys
+import threading
 import time
 import unicodedata
 from dataclasses import dataclass
@@ -326,6 +327,9 @@ class WaveProgress:
     loudness, so the line only ever grows from left to right. The column being
     decoded breathes slowly to show that work continues between percent changes.
     There is no blinking and nothing loops across the screen.
+
+    Drawing runs on its own thread. A console call can block for many milliseconds
+    on a busy machine, and the decoder should not wait for it.
     """
 
     BINS = 240
@@ -344,8 +348,10 @@ class WaveProgress:
         self._energy = [0.0] * self.BINS
         self._count = [0] * self.BINS
         self._started = clock()
-        self._last_draw = -math.inf
+        self._fraction = 0.0
         self._live = False
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
 
     def __enter__(self) -> 'WaveProgress':
         return self
@@ -364,23 +370,32 @@ class WaveProgress:
         for i in range(first, max(first + 1, done * self.BINS // total)):
             self._energy[i] += energy
             self._count[i] += len(samples)
-        if done == total:
-            self._draw(1.0, 'encoding')
-        elif self._due():
-            self._draw(done / total, self._remaining(done / total))
+        self._fraction = done / total
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
 
     def encoded(self, done: int, total: int) -> None:
-        """Show the encoding step. The line is removed once it completes."""
+        """Track the encoding step. The line is removed once it completes."""
         if done == total:
             self.clear()
-        elif self._due():
-            self._draw(1.0, 'encoding')
 
     def clear(self) -> None:
-        """Erase the live line and give the cursor back."""
+        """Stop drawing, erase the live line and give the cursor back."""
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join()
         if self._live:
+            self._erase()
+
+    def _run(self) -> None:
+        try:
+            while not self._stop.is_set():
+                self.draw()
+                self._stop.wait(1 / self.FRAMES_PER_SECOND)
+        except (OSError, ValueError):
+            # The terminal was closed. The conversion itself can still finish.
             self._live = False
-            self._write('\r\x1b[K\x1b[?25h')
 
     def waveform(self, columns: int, fraction: float = 1.0, fade: float = 0.0) -> str:
         """Render the waveform, with columns past fraction drawn as the empty track."""
@@ -410,21 +425,24 @@ class WaveProgress:
         position = (20 * math.log10(rms) - self.FLOOR_DB) / (self.CEILING_DB - self.FLOOR_DB)
         return min(7, max(0, int(position * 8)))
 
-    def _due(self) -> bool:
-        return self._clock() - self._last_draw >= 1 / self.FRAMES_PER_SECOND
-
     def _remaining(self, fraction: float) -> str:
         elapsed = self._clock() - self._started
         if elapsed < self.ETA_AFTER_SECONDS:
             return ''
         return f"{format_duration(math.ceil(elapsed / fraction - elapsed))} left"
 
-    def _draw(self, fraction: float, note: str) -> None:
+    def draw(self) -> None:
+        """Draw the current state over the previous one."""
         now = self._clock()
-        self._last_draw = now
+        fraction = self._fraction
+        note = 'encoding' if fraction >= 1.0 else self._remaining(fraction)
         # The size is read on every draw so a resized window never wraps the line.
         available = self.console.width() - self.indent
         percent = f"{int(fraction * 100):3d}%"
+        if available < len(percent):
+            if self._live:
+                self._erase()
+            return
         columns = min(self.MAX_COLUMNS, available - len(percent) - 2)
         phase = (now - self._started) / self.BREATH_SECONDS
         fade = 0.3 * (1 - math.cos(2 * math.pi * phase))
@@ -441,6 +459,10 @@ class WaveProgress:
         prefix = '' if self._live else '\x1b[?25l'
         self._live = True
         self._write(f"{prefix}\r{' ' * self.indent}{'  '.join(parts)}\x1b[K")
+
+    def _erase(self) -> None:
+        self._live = False
+        self._write('\r\x1b[K\x1b[?25h')
 
     def _write(self, text: str) -> None:
         self.console.stream.write(text)

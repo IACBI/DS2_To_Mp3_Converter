@@ -2,6 +2,7 @@
 
 import io
 import re
+import time
 
 import numpy as np
 import pytest
@@ -49,12 +50,19 @@ def strip_escapes(text):
     return re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', text)
 
 
-def live_progress(theme='slate', depth=TRUECOLOR, unicode=True, indent=2):
+class ManualProgress(WaveProgress):
+    """Draws only when a test calls draw(), so the output is deterministic."""
+
+    def _run(self):
+        pass
+
+
+def live_progress(cls=ManualProgress, unicode=True, indent=2):
     terminal = FakeTerminal()
-    console = Console(terminal, THEMES[theme], depth, animate=True, unicode=unicode,
+    console = Console(terminal, THEMES['slate'], TRUECOLOR, animate=True, unicode=unicode,
                       interactive=True)
     clock = FakeClock()
-    return terminal, WaveProgress(console, indent, clock=clock), clock
+    return terminal, cls(console, indent, clock=clock), clock
 
 
 def frame(level):
@@ -111,6 +119,8 @@ def test_redirected_output_has_no_escapes_and_no_animation():
     progress = WaveProgress(console)
 
     progress.decoded(1, 1, frame(1000))
+    progress.encoded(1, 2)
+    progress.encoded(2, 2)
     console.status('ok', 'done')
 
     assert stream.getvalue() == '  ✓ done\n'
@@ -161,34 +171,59 @@ def test_live_line_redraws_in_place_and_restores_the_cursor(columns):
         for done in range(1, 11):
             clock.now += 0.5
             progress.decoded(done, 10, frame(3000))
+            progress.draw()
         progress.encoded(10, 10)
 
     written = terminal.getvalue()
     assert '\n' not in written
+    assert ' 50%  0:03 left' in strip_escapes(written)
+    assert '100%  encoding' in strip_escapes(written)
     assert written.count('\x1b[?25l') == written.count('\x1b[?25h') == 1
     assert written.endswith('\r\x1b[K\x1b[?25h')
 
 
 def test_cursor_is_restored_when_decoding_is_interrupted(columns):
-    terminal, progress, clock = live_progress()
+    terminal, progress, _ = live_progress()
 
     with pytest.raises(KeyboardInterrupt):
         with progress:
             progress.decoded(1, 10, frame(3000))
+            progress.draw()
             raise KeyboardInterrupt
 
     assert terminal.getvalue().endswith('\x1b[?25h')
 
 
-def test_redraws_are_rate_limited(columns):
-    terminal, progress, clock = live_progress()
+def test_drawing_does_not_block_the_decoder_and_stops_with_it(columns):
+    class SlowTerminal(FakeTerminal):
+        def flush(self):
+            time.sleep(0.05)
 
-    for done in range(1, 1000):
-        clock.now += 0.001
-        progress.decoded(done, 1000, frame(3000))
+    _, progress, _ = live_progress(WaveProgress)
+    progress.console.stream = terminal = SlowTerminal()
+    started = time.perf_counter()
+    for done in range(1, 201):
+        progress.decoded(done, 200, frame(3000))
+    decoding = time.perf_counter() - started
+    time.sleep(0.5)
+    progress.clear()
+    written = terminal.getvalue()
+    time.sleep(0.2)
 
-    draws = terminal.getvalue().count('\r')
-    assert draws <= WaveProgress.FRAMES_PER_SECOND + 1
+    # 200 blocking redraws would take 10 seconds
+    assert decoding < 2
+    assert 1 <= written.count('%') <= 2 + (decoding + 0.6) * WaveProgress.FRAMES_PER_SECOND
+    assert terminal.getvalue() == written
+
+
+def test_closed_terminal_does_not_stop_the_conversion(columns):
+    _, progress, _ = live_progress(WaveProgress)
+    progress.console.stream.close()
+
+    with progress:
+        progress.decoded(1, 2, frame(3000))
+        time.sleep(0.05)
+        progress.decoded(2, 2, frame(3000))
 
 
 @pytest.mark.parametrize('unicode', [True, False])
@@ -198,13 +233,14 @@ def test_live_line_never_wraps(columns, width, indent, unicode):
     columns(width)
     terminal, progress, clock = live_progress(indent=indent, unicode=unicode)
 
-    for done in range(1, 21):
-        clock.now += 700
-        progress.decoded(done, 20, frame(3000))
+    with progress:
+        for done in range(1, 21):
+            clock.now += 700
+            progress.decoded(done, 20, frame(3000))
+            progress.draw()
 
-    if width >= indent + 5:
-        for drawn in strip_escapes(terminal.getvalue()).split('\r'):
-            assert len(drawn) < width
+    for drawn in strip_escapes(terminal.getvalue()).split('\r'):
+        assert len(drawn) < width
 
 
 def test_flow_breaks_between_parts_only_on_a_terminal(columns):

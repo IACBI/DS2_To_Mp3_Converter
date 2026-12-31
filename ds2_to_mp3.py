@@ -25,14 +25,15 @@ import sys
 import time
 import traceback
 from pathlib import Path
-from typing import List, Optional
+from typing import List, NoReturn, Optional, Tuple
 
 # Import the sibling modules (must be in same directory or on PYTHONPATH)
 script_dir = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, script_dir)
 
 from ds2_decoder import (
-    DS2_MAGIC, MP3_BITRATES, DS2Decoder, encode_pcm_to_mp3, parse_ds2_header, write_wav
+    DS2_BLOCK_HEADER_SIZE, DS2_HEADER_SIZE, DS2_MAGIC, MP3_BITRATES, DS2Decoder,
+    check_output_folder, encode_pcm_to_mp3, parse_ds2_header, write_wav
 )
 from ds2_ui import (
     AUTO_THEME, THEMES, Console, WaveProgress, format_duration, format_size, plural,
@@ -80,6 +81,14 @@ def output_path_for(ds2_path: str, output_dir: str, wav: bool = False) -> str:
     return os.path.join(output_dir, f"{Path(ds2_path).stem}_converted{extension}")
 
 
+def _file_identity(path: str) -> Optional[Tuple[int, int]]:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino
+
+
 def convert_file(ds2_path: str, output_dir: str, bitrate: int = 128,
                  codebook_dir: Optional[str] = None, wav: bool = False,
                  console: Optional[Console] = None, label: str = '') -> Optional[str]:
@@ -114,7 +123,8 @@ def convert_file(ds2_path: str, output_dir: str, bitrate: int = 128,
             if magic != DS2_MAGIC:
                 ui.status('fail', f"Not a valid DS2 file (magic: {magic.hex() or 'none'})", indent)
                 return None
-            header = parse_ds2_header(magic + f.read())
+            # Only the header and the first block header are needed here
+            header = parse_ds2_header(magic + f.read(DS2_HEADER_SIZE + DS2_BLOCK_HEADER_SIZE))
 
         mode = 'QP' if header.codec_mode >= 6 else 'SP'
         for details in ui.flow(indent, header.device_model, header.author,
@@ -175,8 +185,15 @@ class _PreviewThemes(argparse.Action):
         parser.exit()
 
 
+class _Parser(argparse.ArgumentParser):
+    """Escapes error messages, which quote arguments such as odd file names."""
+
+    def error(self, message: str) -> NoReturn:
+        super().error(sanitize_for_terminal(message))
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         description='Convert Olympus and Philips DS2 dictation files to MP3 or WAV.',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""\
@@ -230,6 +247,7 @@ def run(args: argparse.Namespace, ui: Console) -> int:
     source_dir = os.path.dirname(source) if os.path.isfile(source) else source
     output_dir = os.path.abspath(args.output) if args.output else source_dir
     os.makedirs(output_dir, exist_ok=True)
+    check_output_folder(output_dir)
 
     ui.line()
     ui.line(f"  {ui.paint('DS2 Converter', 'accent', bold=True)}")
@@ -250,14 +268,15 @@ def run(args: argparse.Namespace, ui: Console) -> int:
         ui.line()
         label = f"{i:>{len(str(total))}}/{total}" if total > 1 else ''
         output_path = output_path_for(ds2_path, output_dir, args.wav)
-        if output_path in written:
-            # Only reachable on case-sensitive filesystems (a.DS2 next to a.ds2)
+        if _file_identity(output_path) in written:
+            # a.DS2 next to a.ds2, or names that differ only in case when the output
+            # folder is on a case-insensitive filesystem
             ui.status('fail', f"{os.path.basename(ds2_path)}: skipped, another file in this "
                               f"batch already produced {os.path.basename(output_path)}")
             failed.append(ds2_path)
         elif convert_file(ds2_path, output_dir, args.bitrate, args.codebook_dir,
                           args.wav, ui, label):
-            written.add(output_path)
+            written.add(_file_identity(output_path))
         else:
             failed.append(ds2_path)
 
@@ -294,7 +313,12 @@ def main() -> None:
         ui.status('warn', 'Cancelled')
         code = 130
     except OSError as e:
-        ui.status('fail', str(e))
+        try:
+            ui.status('fail', str(e))
+        except OSError:
+            # The reader of a pipe went away (EPIPE, or EINVAL on Windows). Python would
+            # fail once more when it flushes stdout at exit, so stdout is redirected.
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         code = 1
     sys.exit(code)
 
