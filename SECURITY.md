@@ -17,7 +17,7 @@ In scope:
 - Crafted `.DS2` files that crash the converter, hang it, or exhaust memory or disk.
 - Unsafe file writes, such as writing outside the output directory or through a
   symlink the user did not expect.
-- Terminal injection through header fields that reach the console.
+- Terminal injection through header fields or file names that reach the console.
 
 Out of scope:
 

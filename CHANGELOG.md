@@ -6,8 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- A new terminal interface. The progress line draws the recording's waveform as it is
+  decoded, with the percentage and time left. It is redrawn in place at most 12 times a
+  second, and only on an interactive terminal.
+- Six colour themes (`slate`, `forest`, `ember`, `orchid`, `daylight`, `mono`), chosen
+  with `--theme` or the `DS2_THEME` environment variable. `--themes` previews them.
+  `NO_COLOR` is respected.
+- `--no-animation` turns the progress line off.
+
 ### Security
 
+- Files larger than 256 MiB are rejected before they are read. A file with zero frame
+  counts used to pass the 12-hour check at any size.
+- When an existing private output file is replaced on Linux or macOS, the temporary file
+  is private too. It used to be readable by other users until it was renamed.
+- Paths and command-line error messages are escaped like header text before printing.
 - DS2 frame counts from block headers are clamped to what the encoded payload can
   hold (plus one trailing partial frame), so work is proportional to the real
   payload rather than the declared count. A warning is printed when clamping happens.
@@ -31,6 +46,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Decoding is about 6 to 9 times faster, with identical output.
+- Long recordings need less memory: decoded audio is stored as 16-bit samples, and MP3
+  and WAV data are written to disk in chunks.
+- **Behavior change:** `-b` accepts only the bitrates MP3 defines at 44.1 kHz. Other
+  values used to be rounded by the encoder or fail after decoding.
+- **Behavior change:** folder mode matches the `.DS2` extension in any letter case and
+  skips hidden files.
+- Dates that are unset or impossible are left out of the output and the MP3 tags.
 - **Behavior change:** block-header frame counts above what the payload can hold
   are clamped to the payload, with a warning. Valid files decode byte-identically.
 - **Behavior change:** files longer than 12 hours are rejected.
@@ -39,6 +62,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- MP3 conversion failed with "LAME encoding failed" on SP recordings longer than about
+  7 seconds at the default bitrate, and on QP recordings at 192 kbps and above.
+- `--codebook-dir` was ignored for QP files.
+- Folders with `[` or `]` in their name were reported as empty.
+- A long corrupt stretch could silence or distort the rest of a recording. The decoder
+  now resets itself and continues.
+- An error while writing ID3 tags could leave a damaged MP3 in place of a good one.
+- A QP file that declares too many frames no longer gets an extra frame of made-up audio
+  when its payload ends exactly on a frame boundary.
+- Two inputs in one batch that map to the same output name no longer overwrite each
+  other. The second one is reported as failed.
+- A file that ends inside a block now causes a warning. The partial block was dropped
+  silently.
+- An output folder that cannot be written to is reported before decoding starts.
+- Ctrl+C and a closed output pipe end the program without a traceback.
 - The CLI no longer crashes with `UnicodeEncodeError` when its output encoding
   cannot represent the banner characters (legacy Windows code pages, piped output
   with ASCII encoding). Unencodable characters are replaced instead.
+
+### Removed
+
+- The undocumented command line in `ds2_decoder.py` and its helpers `decode_ds2_to_wav`
+  and `decode_ds2_to_mp3`. Use `ds2_to_mp3.py`.
