@@ -5,9 +5,12 @@ chunked-output changes, so these fail if decoding math is altered by accident.
 """
 
 import hashlib
+import random
 
 import numpy as np
+import pytest
 
+import ds2_decoder as dec
 from ds2_decoder import DS2Decoder
 from ds2_fixtures import QP_FORMAT, SP_FORMAT, make_ds2, random_payload
 
@@ -40,3 +43,21 @@ def test_qp_output_matches_reference_hash(tmp_path):
     assert samples.dtype == np.int16
     assert samples.shape == (18 * 256,)
     assert hashlib.sha256(samples.tobytes()).hexdigest() == GOLDEN_QP_SHA256
+
+
+@pytest.mark.parametrize("stages, size", [
+    (dec.SP_NUM_COEFFS, dec.SP_SUBFRAME_SIZE),
+    (dec.QP_NUM_COEFFS, dec.QP_SUBFRAME_SIZE),
+])
+def test_unrolled_lattice_is_bit_identical_to_the_reference(stages, size):
+    rng = random.Random(stages)
+    for _ in range(200):
+        coeffs = [rng.uniform(-1, 1) for _ in range(stages)]
+        state = [rng.uniform(-30000, 30000) for _ in range(stages)]
+        excitation = [rng.uniform(-5000, 5000) for _ in range(size)]
+        before = list(state)
+
+        actual = dec._UNROLLED_LATTICE[stages](excitation, coeffs, state)
+
+        assert actual == dec.lattice_synthesis(excitation, coeffs, state)
+        assert state == before

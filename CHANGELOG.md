@@ -39,14 +39,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Header strings (device, author, date, duration) and error messages are printed with
   control, format (bidi overrides, zero-width characters), line/paragraph separator,
   private-use and surrogate characters escaped. Tracebacks are printed sanitized too.
-- Dependencies are pinned in `requirements.txt` and `requirements-dev.txt`.
+- Dependencies, including indirect ones, are pinned with SHA-256 hashes in
+  `requirements.txt` and `requirements-dev.txt`, so pip refuses a changed package.
 - CI runs the test suite with read-only token permissions and without persisted
   checkout credentials. Dependabot checks pip and GitHub Actions monthly.
 - Added `SECURITY.md` with the private reporting process.
 
 ### Changed
 
-- Decoding is about 6 to 9 times faster, with identical output.
+- Decoding is about 9 times faster, with identical output.
 - Long recordings need less memory: decoded audio is stored as 16-bit samples, and MP3
   and WAV data are written to disk in chunks.
 - **Behavior change:** `-b` accepts only the bitrates MP3 defines at 44.1 kHz. Other

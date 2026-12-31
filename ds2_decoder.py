@@ -547,9 +547,8 @@ def lattice_synthesis(excitation: Sequence[float], coeffs: Sequence[float],
       acc = acc - state[k] * coeffs[k]
       state[k+1] = coeffs[k] * acc + state[k]
 
-    This is the hot loop of the decoder. Every sample depends on the previous one,
-    so it cannot be vectorized, and plain floats are several times faster here than
-    indexing NumPy arrays element by element.
+    This is the reference version. The decoder runs the unrolled versions below, which
+    must do the same operations in the same order to give bit-identical output.
 
     Args:
         excitation: Input excitation signal (subframe_size samples)
@@ -577,6 +576,108 @@ def lattice_synthesis(excitation: Sequence[float], coeffs: Sequence[float],
         output.append(acc)
 
     return output, temp
+
+
+# The filter is the hot loop of the decoder. Every sample depends on the previous one, so
+# it cannot be vectorized. Writing the stages out with one local variable per coefficient
+# and state value avoids list indexing and cuts decoding time by a quarter to a third.
+
+def _lattice_synthesis_14(excitation: Sequence[float], coeffs: Sequence[float],
+                          state: Sequence[float]) -> Tuple[List[float], List[float]]:
+    """lattice_synthesis for exactly 14 stages, with the inner loop written out."""
+    (c0, c1, c2, c3, c4, c5, c6,
+     c7, c8, c9, c10, c11, c12, c13) = coeffs
+    (s0, s1, s2, s3, s4, s5, s6,
+     s7, s8, s9, s10, s11, s12, s13) = state
+    output = []
+
+    for sample in excitation:
+        acc = sample - s13 * c13
+        acc -= s12 * c12
+        s13 = c12 * acc + s12
+        acc -= s11 * c11
+        s12 = c11 * acc + s11
+        acc -= s10 * c10
+        s11 = c10 * acc + s10
+        acc -= s9 * c9
+        s10 = c9 * acc + s9
+        acc -= s8 * c8
+        s9 = c8 * acc + s8
+        acc -= s7 * c7
+        s8 = c7 * acc + s7
+        acc -= s6 * c6
+        s7 = c6 * acc + s6
+        acc -= s5 * c5
+        s6 = c5 * acc + s5
+        acc -= s4 * c4
+        s5 = c4 * acc + s4
+        acc -= s3 * c3
+        s4 = c3 * acc + s3
+        acc -= s2 * c2
+        s3 = c2 * acc + s2
+        acc -= s1 * c1
+        s2 = c1 * acc + s1
+        acc -= s0 * c0
+        s1 = c0 * acc + s0
+        s0 = acc
+        output.append(acc)
+
+    return output, [s0, s1, s2, s3, s4, s5, s6,
+                    s7, s8, s9, s10, s11, s12, s13]
+
+
+def _lattice_synthesis_16(excitation: Sequence[float], coeffs: Sequence[float],
+                          state: Sequence[float]) -> Tuple[List[float], List[float]]:
+    """lattice_synthesis for exactly 16 stages, with the inner loop written out."""
+    (c0, c1, c2, c3, c4, c5, c6, c7,
+     c8, c9, c10, c11, c12, c13, c14, c15) = coeffs
+    (s0, s1, s2, s3, s4, s5, s6, s7,
+     s8, s9, s10, s11, s12, s13, s14, s15) = state
+    output = []
+
+    for sample in excitation:
+        acc = sample - s15 * c15
+        acc -= s14 * c14
+        s15 = c14 * acc + s14
+        acc -= s13 * c13
+        s14 = c13 * acc + s13
+        acc -= s12 * c12
+        s13 = c12 * acc + s12
+        acc -= s11 * c11
+        s12 = c11 * acc + s11
+        acc -= s10 * c10
+        s11 = c10 * acc + s10
+        acc -= s9 * c9
+        s10 = c9 * acc + s9
+        acc -= s8 * c8
+        s9 = c8 * acc + s8
+        acc -= s7 * c7
+        s8 = c7 * acc + s7
+        acc -= s6 * c6
+        s7 = c6 * acc + s6
+        acc -= s5 * c5
+        s6 = c5 * acc + s5
+        acc -= s4 * c4
+        s5 = c4 * acc + s4
+        acc -= s3 * c3
+        s4 = c3 * acc + s3
+        acc -= s2 * c2
+        s3 = c2 * acc + s2
+        acc -= s1 * c1
+        s2 = c1 * acc + s1
+        acc -= s0 * c0
+        s1 = c0 * acc + s0
+        s0 = acc
+        output.append(acc)
+
+    return output, [s0, s1, s2, s3, s4, s5, s6, s7,
+                    s8, s9, s10, s11, s12, s13, s14, s15]
+
+
+_UNROLLED_LATTICE = {
+    SP_NUM_COEFFS: _lattice_synthesis_14,
+    QP_NUM_COEFFS: _lattice_synthesis_16,
+}
 
 
 def decode_combined_pitch(combined: int, pitch_range: int, min_pitch: int,
@@ -867,6 +968,7 @@ class DS2Decoder:
             refl_indices, self.codebook, self.num_coeffs
         )
         size = self.subframe_size
+        synthesize = _UNROLLED_LATTICE[self.num_coeffs]
 
         frame: List[float] = []
         for (pitch_gain_idx, cb_index, gain_idx, pulses), pitch in zip(subframes, pitches):
@@ -894,7 +996,7 @@ class DS2Decoder:
                 excitation[pos] += amplitude
 
             # --- Lattice synthesis filter ---
-            output, self.lattice_state = lattice_synthesis(
+            output, self.lattice_state = synthesize(
                 excitation, coeffs, self.lattice_state
             )
 
