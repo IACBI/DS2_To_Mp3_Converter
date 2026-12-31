@@ -20,6 +20,7 @@ Both use a CELP (Code-Excited Linear Prediction) architecture with:
 Dependencies: numpy, lameenc, mutagen
 """
 
+import io
 import math
 import os
 import secrets
@@ -30,6 +31,7 @@ import wave
 from array import array
 from bisect import bisect_right
 from dataclasses import dataclass
+from datetime import datetime
 from functools import lru_cache
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -49,8 +51,16 @@ DS2_BLOCK_HEADER_SIZE = 6  # Per-block header bytes
 # headers, so this bounds decode work even when the payload is large enough.
 MAX_AUDIO_SECONDS = 12 * 3600
 
+# Files are read into memory, so their size is bounded too. 12 hours of QP audio, the
+# larger mode, take about 153 MB.
+MAX_FILE_BYTES = 256 * 1024 * 1024
+
 # Called after each decoded frame with (frames done, total frames, int16 samples).
 FrameProgress = Callable[[int, int, np.ndarray], None]
+
+# Samples are clipped to 16 bits. Valid audio stays near that range, so anything this
+# far beyond it means the synthesis filter has diverged on corrupt data.
+_DIVERGENCE_LIMIT = 1e7
 
 # --- SP Mode (Standard Play) constants ---
 SP_SAMPLE_RATE = 12000
@@ -179,12 +189,14 @@ class DS2Header:
 
     @property
     def creation_datetime(self) -> str:
-        """Parse YYMMDDHHMMSS to readable format."""
+        """Creation time as YYYY-MM-DD HH:MM:SS, or '' if the recorder left it unset."""
+        ts = self.creation_timestamp
+        if len(ts) != 12 or not (ts.isascii() and ts.isdigit()):
+            return ''
         try:
-            ts = self.creation_timestamp
-            return f"20{ts[0:2]}-{ts[2:4]}-{ts[4:6]} {ts[6:8]}:{ts[8:10]}:{ts[10:12]}"
-        except (IndexError, ValueError):
-            return self.creation_timestamp
+            return str(datetime(2000 + int(ts[:2]), *(int(ts[i:i + 2]) for i in range(2, 12, 2))))
+        except ValueError:
+            return ''
 
 
 def parse_ds2_header(data: bytes) -> DS2Header:
@@ -221,7 +233,7 @@ def parse_ds2_header(data: bytes) -> DS2Header:
     def read_null_str(offset: int, max_len: int) -> str:
         """Read a null-terminated string from offset."""
         end = data.index(0, offset, offset + max_len) if 0 in data[offset:offset + max_len] else offset + max_len
-        return data[offset:end].decode('ascii', errors='replace').strip('\x00\xff')
+        return data[offset:end].strip(b'\x00\xff').decode('ascii', errors='replace')
 
     device_model = read_null_str(0x0C, 16)
     file_id = struct.unpack_from('<H', data, 0x1C)[0]
@@ -352,8 +364,8 @@ def _sp_frames_supported(available_bytes: int, first_swap: int) -> int:
 
 
 def _qp_frames_supported(available_bytes: int) -> int:
-    # Same one-partial-frame tolerance as _sp_frames_supported.
-    return available_bytes // (QP_FRAME_BITS // 8) + 1
+    # A trailing partial frame counts, because the reader zero-fills it.
+    return math.ceil(available_bytes / (QP_FRAME_BITS // 8))
 
 
 def _warn_clamped_frames(declared: int, usable: int) -> None:
@@ -388,6 +400,10 @@ def demux_ds2(data: bytes) -> Tuple[Any, int, str]:
     num_blocks = (len(data) - DS2_HEADER_SIZE) // DS2_BLOCK_SIZE
     if num_blocks <= 0:
         raise ValueError("DS2 file has no audio data blocks")
+
+    trailing = (len(data) - DS2_HEADER_SIZE) % DS2_BLOCK_SIZE
+    if trailing:
+        print(f"  Warning: DS2 file ends inside a block; ignoring the last {trailing} bytes")
 
     # Detect format from first block header byte 4
     format_type = data[DS2_HEADER_SIZE + 4]
@@ -495,32 +511,32 @@ def demux_ds2(data: bytes) -> Tuple[Any, int, str]:
 # Codec Algorithms
 # =============================================================================
 
-def load_codebook(path: str, num_coeffs: int) -> List[np.ndarray]:
+@lru_cache(maxsize=None)
+def load_codebook(path: str, num_coeffs: int) -> List[List[float]]:
     """
     Load per-coefficient reflection codebook vectors from .npz file.
 
-    Each codebook[i] is a 1D array of f64 values. The index read from
+    Each codebook[i] is a list of f64 values. The index read from
     the bitstream selects one entry as the dequantized reflection coefficient.
+
+    The result is cached and shared, so a batch reads each file once. Do not modify it.
     """
-    data = np.load(path)
-    codebook = [data[f'coeff_{i}'] for i in range(num_coeffs)]
+    with np.load(path) as data:
+        codebook = [data[f'coeff_{i}'].astype(np.float64).tolist() for i in range(num_coeffs)]
 
     # SP coeff_13 fix: the DLL only has 4 entries but we need 8 (3-bit index)
     # Use the FFmpeg DSS SP row 13 table as fallback
     if num_coeffs == 14 and len(codebook[13]) < 8:
-        ffmpeg_row13 = np.array(
-            [-11239, -7220, -4040, -1406, 971, 3321, 6006, 9697],
-            dtype=np.float64
-        ) / 32768
-        codebook[13] = ffmpeg_row13
+        ffmpeg_row13 = [-11239, -7220, -4040, -1406, 971, 3321, 6006, 9697]
+        codebook[13] = [value / 32768 for value in ffmpeg_row13]
 
     return codebook
 
 
-def dequantize_reflection_coeffs(indices: Sequence[int], codebook: List[np.ndarray],
+def dequantize_reflection_coeffs(indices: Sequence[int], codebook: List[List[float]],
                                  num_coeffs: int) -> List[float]:
     """Look up reflection coefficients from codebook indices."""
-    return [float(codebook[i][min(indices[i], len(codebook[i]) - 1)])
+    return [codebook[i][min(indices[i], len(codebook[i]) - 1)]
             for i in range(num_coeffs)]
 
 
@@ -734,10 +750,14 @@ class DS2Decoder:
             (samples, header): int16 numpy array and parsed header
         """
         with open(ds2_path, 'rb') as f:
-            data = f.read()
+            size = os.fstat(f.fileno()).st_size
+            if size > MAX_FILE_BYTES:
+                raise ValueError(f"DS2 file is larger than the {MAX_FILE_BYTES}-byte limit")
+            data = f.read(size)
 
         header = parse_ds2_header(data)
         frame_data, total_frames, detected_mode = demux_ds2(data)
+        del data  # The payload was copied out; a long recording should not be held twice
 
         # Switch mode if file doesn't match. demux_ds2 does not depend on the decoder
         # state, so its result is reused rather than demuxing (and warning) again.
@@ -794,6 +814,7 @@ class DS2Decoder:
                 samples = self._synthesize_frame(refl_indices, subframes, pitches)
             except Exception:
                 samples = [0.0] * self.samples_per_frame
+                self.reset()
             self._store_frame(out, fi, total_frames, samples)
 
         return out
@@ -822,6 +843,8 @@ class DS2Decoder:
                     samples = self._synthesize_frame(refl_indices, subframes, pitches)
                 except Exception:
                     samples = [0.0] * self.samples_per_frame
+                    self.reset()
+                    previous = 0.0
 
                 # De-emphasis filter: y[n] = x[n] + 0.1*y[n-1]
                 for i, sample in enumerate(samples):
@@ -886,6 +909,11 @@ class DS2Decoder:
 
             frame += output
 
+        # Corrupt parameters can make the filter diverge. Without this check the bad
+        # state would silence or distort every later frame. NaN fails the test as well.
+        if not (max(frame) < _DIVERGENCE_LIMIT and min(frame) > -_DIVERGENCE_LIMIT
+                and all(map(math.isfinite, frame))):
+            raise ValueError("synthesis filter diverged")
         return frame
 
 
@@ -894,6 +922,7 @@ class DS2Decoder:
 # =============================================================================
 
 _TEMP_CREATE_ATTEMPTS = 5
+_WAV_CHUNK_SAMPLES = 1 << 16
 
 
 def _create_temp_beside(final_path: str) -> Tuple[int, str]:
@@ -901,7 +930,10 @@ def _create_temp_beside(final_path: str) -> Tuple[int, str]:
 
     O_EXCL means an existing file or symlink at the random name is never opened.
     The mode is 0o666, so the OS applies the process umask as it does for any new file.
+    If the output already exists the temp file is private until it gets that file's mode,
+    so a recording that was private is never readable by others while it is rewritten.
     """
+    mode = 0o666 if _existing_output_mode(final_path) is None else 0o600
     directory = os.path.dirname(os.path.abspath(final_path))
     # The output name is left out of the temp name so a long output name cannot
     # push it past the filesystem's name length limit.
@@ -909,7 +941,7 @@ def _create_temp_beside(final_path: str) -> Tuple[int, str]:
     for _ in range(_TEMP_CREATE_ATTEMPTS):
         tmp_path = os.path.join(directory, f'.ds2-{secrets.token_hex(8)}.tmp')
         try:
-            return os.open(tmp_path, flags, 0o666), tmp_path
+            return os.open(tmp_path, flags, mode), tmp_path
         except FileExistsError:
             continue
     raise FileExistsError(f"could not create a unique temporary file in {directory}")
@@ -920,6 +952,13 @@ def _remove_quietly(path: str) -> None:
         os.unlink(path)
     except OSError:
         pass
+
+
+def check_output_folder(directory: str) -> None:
+    """Raise OSError if no file can be created in directory, before any work is done."""
+    fd, path = _create_temp_beside(os.path.join(directory, 'probe'))
+    os.close(fd)
+    _remove_quietly(path)
 
 
 def _existing_output_mode(final_path: str) -> Optional[int]:
@@ -960,7 +999,9 @@ def write_wav(wav_path: str, samples: np.ndarray, sample_rate: int) -> None:
                 w.setnchannels(1)
                 w.setsampwidth(2)
                 w.setframerate(sample_rate)
-                w.writeframes(samples.tobytes())
+                # In chunks, so a long recording is not copied in memory a second time
+                for start in range(0, len(samples), _WAV_CHUNK_SAMPLES):
+                    w.writeframes(samples[start:start + _WAV_CHUNK_SAMPLES].tobytes())
         _apply_output_mode(tmp_path, wav_path)
         os.replace(tmp_path, wav_path)
     except BaseException:
@@ -979,6 +1020,19 @@ MP3_BITRATES = (32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)
 # to 44.1 kHz can produce more than that, so one large encode() call fails (12 kHz input
 # at 128 kbps breaks after about 7 seconds). Small chunks stay inside the fixed part.
 _MP3_CHUNK_SAMPLES = 2048
+
+
+def _id3_tag_bytes(metadata: Dict[str, str]) -> bytes:
+    """Build an ID3v2 tag from optional 'title', 'artist' and 'date' values."""
+    from mutagen.id3 import ID3, TDRC, TIT2, TPE1
+
+    tags = ID3()
+    for key, frame in (('title', TIT2), ('artist', TPE1), ('date', TDRC)):
+        if metadata.get(key):
+            tags.add(frame(encoding=3, text=[metadata[key]]))
+    buffer = io.BytesIO()
+    tags.save(buffer)
+    return buffer.getvalue()
 
 
 def encode_pcm_to_mp3(pcm_samples: np.ndarray, sample_rate: int,
@@ -1010,44 +1064,22 @@ def encode_pcm_to_mp3(pcm_samples: np.ndarray, sample_rate: int,
     encoder.set_channels(1)
     encoder.set_quality(2)  # 2 = high quality
 
+    # Tags go in front of the audio in the temp file, so a tagging problem can never
+    # damage audio that is already written. The temp file is then renamed into place,
+    # so a symlink at output_path is replaced rather than followed.
+    tags = _id3_tag_bytes(metadata) if metadata else b''
     total = len(pcm_samples)
-    mp3_data = bytearray()
-    # At least one call is needed even for empty audio: flush() fails without it.
-    for start in range(0, max(total, 1), _MP3_CHUNK_SAMPLES):
-        chunk = pcm_samples[start:start + _MP3_CHUNK_SAMPLES]
-        mp3_data += encoder.encode(chunk.tobytes())
-        if progress is not None:
-            progress(start + len(chunk), total)
-    mp3_data += encoder.flush()
-
-    # Tag and rename the temp file, not output_path, so a symlink there is replaced
-    # rather than followed.
     fd, tmp_path = _create_temp_beside(output_path)
     try:
         with os.fdopen(fd, 'wb') as f:
-            f.write(mp3_data)
-
-        # Write ID3 tags if metadata provided
-        if metadata:
-            try:
-                from mutagen.mp3 import MP3
-                from mutagen.id3 import TDRC, TIT2, TPE1
-
-                audio = MP3(tmp_path)
-                if audio.tags is None:
-                    audio.add_tags()
-
-                if 'title' in metadata:
-                    audio.tags.add(TIT2(encoding=3, text=[metadata['title']]))
-                if 'artist' in metadata:
-                    audio.tags.add(TPE1(encoding=3, text=[metadata['artist']]))
-                if 'date' in metadata:
-                    audio.tags.add(TDRC(encoding=3, text=[metadata['date']]))
-
-                audio.save()
-            except Exception as e:
-                print(f"  Warning: Could not write ID3 tags: {e}")
-
+            f.write(tags)
+            # At least one call is needed even for empty audio: flush() fails without it.
+            for start in range(0, max(total, 1), _MP3_CHUNK_SAMPLES):
+                chunk = pcm_samples[start:start + _MP3_CHUNK_SAMPLES]
+                f.write(encoder.encode(chunk.tobytes()))
+                if progress is not None:
+                    progress(start + len(chunk), total)
+            f.write(encoder.flush())
         _apply_output_mode(tmp_path, output_path)
         os.replace(tmp_path, output_path)
     except BaseException:

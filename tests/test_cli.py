@@ -1,8 +1,10 @@
 """Behaviour of the command line around the decoder: selection, options, exit codes."""
 
 import os
+import subprocess
 import sys
 
+import numpy as np
 import pytest
 
 import ds2_decoder as dec
@@ -150,7 +152,6 @@ def test_qp_file_uses_the_given_codebook_folder(tmp_path):
 def test_long_recording_encodes_to_full_length_mp3(tmp_path, sample_rate, bitrate):
     # One encode() call for the whole recording overflowed lameenc's output buffer.
     from mutagen.mp3 import MP3
-    import numpy as np
     seconds = 20
     tone = (np.sin(np.arange(sample_rate * seconds) / 20) * 8000).astype(np.int16)
     out = tmp_path / 'long.mp3'
@@ -173,3 +174,143 @@ def test_decoder_reports_every_frame(tmp_path):
 
     assert [(done, total) for done, total, _ in seen] == [(i, 9) for i in range(1, 10)]
     assert b''.join(frame.tobytes() for _, _, frame in seen) == samples.tobytes()
+
+
+def test_id3_tags_carry_the_header_metadata(tmp_path, run):
+    from mutagen.mp3 import MP3
+
+    run(write(tmp_path / 'a.DS2'))
+
+    tags = MP3(tmp_path / 'a_converted.mp3').tags
+    assert str(tags['TIT2']) == 'DPM 6000 - Recording 5018'
+    assert str(tags['TPE1']) == 'DPM 6000'
+    assert str(tags['TDRC']) == '2025-01-01 12:00:00'
+
+
+def test_oversized_file_is_rejected(tmp_path, run, monkeypatch):
+    monkeypatch.setattr(dec, 'MAX_FILE_BYTES', 2000)
+
+    code, captured = run(write(tmp_path / 'a.DS2'))
+
+    assert code == 1
+    assert 'larger than the 2000-byte limit' in captured.out
+    assert os.listdir(tmp_path) == ['a.DS2']
+
+
+def test_rejected_argument_is_escaped(run):
+    code, captured = run('a.DS2', '--evil\x1b[31m')
+
+    assert code == 2
+    assert '\\x1b[31m' in captured.err
+
+
+def test_names_that_share_an_output_do_not_overwrite_each_other(tmp_path, run, monkeypatch):
+    first = write(tmp_path / 'a.DS2')
+    other = tmp_path / 'other'
+    other.mkdir()
+    second = write(other / 'a.DS2', seed=2)
+    monkeypatch.setattr(cli, 'find_ds2_files', lambda path: [str(first), str(second)])
+
+    code, captured = run(tmp_path)
+
+    assert code == 1
+    assert 'already produced a_converted.mp3' in captured.out
+
+
+def test_diverging_audio_does_not_silence_the_next_segment(tmp_path):
+    good = [(4, random_payload(7))]
+    corrupt = [(10, b'\xff' * 506)] * 150
+    path = tmp_path / 'a.DS2'
+    data = bytearray(make_ds2(corrupt + good, QP_FORMAT))
+    # 0x01 keeps the corrupt blocks in one segment, so the filter state builds up
+    for block in range(1, len(corrupt)):
+        data[dec.DS2_HEADER_SIZE + block * dec.DS2_BLOCK_SIZE + 1] = 0x01
+    path.write_bytes(data)
+    alone = tmp_path / 'b.DS2'
+    alone.write_bytes(make_ds2(good, QP_FORMAT))
+
+    samples, _ = dec.DS2Decoder().decode_file(str(path))
+    expected, _ = dec.DS2Decoder().decode_file(str(alone))
+
+    assert np.count_nonzero(expected) > 0
+    # The de-emphasis filter carries a short tail over from the previous segment.
+    assert np.array_equal(samples[-len(expected):][256:], expected[256:])
+
+
+def test_qp_frame_budget_adds_no_frame_when_the_payload_divides_evenly():
+    assert dec._qp_frames_supported(28 * 506) == 253
+    assert dec._qp_frames_supported(506) == 10
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX permission bits')
+def test_rewriting_a_private_output_never_exposes_the_temp_file(tmp_path):
+    out = tmp_path / 'out.wav'
+    out.write_bytes(b'old')
+    os.chmod(out, 0o600)
+
+    fd, path = dec._create_temp_beside(str(out))
+    os.close(fd)
+
+    assert os.stat(path).st_mode & 0o077 == 0
+
+
+@pytest.mark.parametrize('stamp', [bytes(12), b'\xff' * 12, b' ' * 12, b'259999999999'])
+def test_unset_or_impossible_date_is_left_out(tmp_path, run, stamp):
+    from mutagen.mp3 import MP3
+    path = write(tmp_path / 'a.DS2')
+    data = bytearray(path.read_bytes())
+    data[0x26:0x32] = stamp
+    path.write_bytes(data)
+
+    code, captured = run(path)
+
+    assert code == 0
+    assert 'DPM 6000 · SP 12 kHz' in captured.out
+    assert 'TDRC' not in MP3(tmp_path / 'a_converted.mp3').tags
+
+
+def test_file_cut_inside_a_block_warns(tmp_path, run):
+    path = tmp_path / 'a.DS2'
+    path.write_bytes(make_ds2([(12, random_payload(i)) for i in range(3)])[:-1])
+
+    code, captured = run(path)
+
+    assert code == 0
+    assert 'ends inside a block; ignoring the last 511 bytes' in captured.out
+
+
+def test_unwritable_output_folder_fails_before_decoding(tmp_path, run, monkeypatch):
+    def refuse(directory):
+        raise PermissionError('folder is read-only')
+
+    def unexpected(*args):
+        raise AssertionError('decoded before checking the folder')
+
+    monkeypatch.setattr(cli, 'check_output_folder', refuse)
+    monkeypatch.setattr(cli, 'convert_file', unexpected)
+
+    code, captured = run(write(tmp_path / 'a.DS2'))
+
+    assert code == 1
+    assert 'folder is read-only' in captured.out
+
+
+def test_closed_pipe_ends_without_a_traceback(tmp_path):
+    source = write(tmp_path / 'a.DS2')
+    reader, writer = os.pipe()
+    os.close(reader)
+    try:
+        result = subprocess.run([sys.executable, cli.__file__, str(source)],
+                                stdout=writer, stderr=subprocess.PIPE, timeout=120)
+    finally:
+        os.close(writer)
+
+    assert result.returncode == 1
+    assert b'Traceback' not in result.stderr
+
+
+def test_header_padding_is_not_shown(tmp_path):
+    data = bytearray(write(tmp_path / 'a.DS2').read_bytes())
+    data[0x240:0x240 + 30] = b'Ann'.ljust(30, b'\xff')
+
+    assert dec.parse_ds2_header(bytes(data)).author == 'Ann'
