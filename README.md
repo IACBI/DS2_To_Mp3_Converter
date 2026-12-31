@@ -72,12 +72,12 @@ Notes:
 
 - Output is named `<name>_converted.mp3` (or `.wav`). The input file is never modified.
 - An existing output file with the same name is replaced. The new file is written to a temporary file in the output folder and then renamed over the old one, so a failed conversion leaves the previous output in place.
-- Folder mode does not descend into subfolders. It picks up files with a `.DS2` extension in any letter case and skips hidden files.
+- Folder mode does not descend into subfolders. It picks up files with a `.DS2` extension in any letter case and skips files whose name starts with a dot.
 - A file without a `.DS2` extension is still tried, with a warning.
 - If a block header declares more frames than the file contains, decoding stops at the data that is present and a warning is printed.
 - If a file ends in the middle of a block, that last partial block is skipped and a warning is printed.
 - Files that declare more than 12 hours of audio, or are larger than 256 MiB, are rejected with an error.
-- A failed file does not stop the batch. The exit code is 0 only when every file converts, and 1 otherwise. Ctrl+C stops the run with exit code 130 and leaves no partial file behind.
+- A failed file does not stop the batch. The exit code is 0 only when every file converts, 1 when any fails, and 2 for invalid arguments. Ctrl+C stops the run with exit code 130 and leaves no partial file behind.
 
 ### Configuration
 
@@ -123,7 +123,7 @@ Codec, [hirparak/dss-codec](https://github.com/hirparak/dss-codec) projesinde te
 - SP (12 kHz) ve QP (16 kHz) kayıtlarını çözer. Mod dosyanın kendisinden okunur, bir bayrak gerekmez.
 - MP3 çıktısı varsayılan olarak 44,1 kHz'e yeniden örneklenir ve 128 kbps olur. Bitrate'i `-b` ile değiştirebilirsiniz. WAV çıktısı dosyanın kendi örnekleme hızını (12 kHz ya da 16 kHz) korur; tek kanallı, 16 bit PCM'dir.
 - MP3 dosyalarına başlık, sanatçı ve tarih ID3 etiketleri, dosya başlığındaki bilgilerden yazılır. WAV dosyalarında etiket bulunmaz.
-- QP kayıtlarında duraklatma ve düzenleme noktaları bit akışından algılanır; her birinde kodlayıcının durumu sıfırlanır.
+- QP kayıtlarında duraklatma ve düzenleme noktaları bit akışından algılanır; her birinde kod çözücünün durumu sıfırlanır.
 - Dosya çözülürken ilerleme satırı kaydın kendi dalga biçimini çizer; yanında yüzde ve kalan süre görünür. Altı renk teması vardır.
 - Başlıktaki metinler (cihaz, yazar, tarih) ekrana yazılırken denetim ve yön değiştirici karakterler kaçış dizisine çevrilir.
 
@@ -170,12 +170,12 @@ Notlar:
 
 - Çıktı `<ad>_converted.mp3` (ya da `.wav`) adını alır. Girdi dosyası hiçbir zaman değiştirilmez.
 - Aynı adda bir çıktı dosyası varsa değiştirilir. Yeni dosya önce çıktı klasöründe geçici bir dosyaya yazılır, sonra eskisinin üzerine taşınır. Dönüşüm başarısız olursa önceki çıktı yerinde kalır.
-- Klasör modu alt klasörlere inmez. Uzantısı `.DS2` olan dosyaları büyük/küçük harf ayırmadan bulur, gizli dosyaları atlar.
+- Klasör modu alt klasörlere inmez. Uzantısı `.DS2` olan dosyaları büyük/küçük harf ayırmadan bulur, adı noktayla başlayan dosyaları atlar.
 - `.DS2` uzantısı olmayan bir dosya yine denenir, ama bir uyarı yazılır.
 - Bir blok başlığı dosyada bulunandan fazla çerçeve bildiriyorsa çözme, mevcut veriyle sınırlanır ve bir uyarı yazılır.
 - Dosya bir bloğun ortasında bitiyorsa yarım kalan son blok atlanır ve bir uyarı yazılır.
 - 12 saatten uzun ses bildiren ya da 256 MiB'tan büyük dosyalar hata vererek reddedilir.
-- Bir dosyadaki hata toplu işlemi durdurmaz. Çıkış kodu, yalnızca tüm dosyalar başarıyla dönüştüğünde 0, aksi halde 1 olur. Ctrl+C işlemi 130 çıkış koduyla durdurur ve geride yarım dosya bırakmaz.
+- Bir dosyadaki hata toplu işlemi durdurmaz. Çıkış kodu, yalnızca tüm dosyalar başarıyla dönüştüğünde 0'dır; başarısız dosya varsa 1, geçersiz argümanda 2 olur. Ctrl+C işlemi 130 çıkış koduyla durdurur ve geride yarım dosya bırakmaz.
 
 ### Yapılandırma
 

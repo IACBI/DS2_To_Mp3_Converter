@@ -314,3 +314,43 @@ def test_header_padding_is_not_shown(tmp_path):
     data[0x240:0x240 + 30] = b'Ann'.ljust(30, b'\xff')
 
     assert dec.parse_ds2_header(bytes(data)).author == 'Ann'
+
+
+def test_symlink_to_another_output_is_replaced_not_mistaken_for_it(tmp_path, run):
+    write(tmp_path / 'a.DS2')
+    write(tmp_path / 'b.DS2', seed=2)
+    link = tmp_path / 'b_converted.mp3'
+    try:
+        link.symlink_to(tmp_path / 'a_converted.mp3')
+    except OSError as exc:
+        pytest.skip(f'symlinks unavailable on this platform: {exc}')
+
+    code, captured = run(tmp_path)
+
+    assert code == 0
+    assert not link.is_symlink()
+
+
+CLOSED_PIPE_CASES = {
+    'themes': "sys.argv[1:] = ['--themes']",
+    'help': "sys.argv[1:] = ['--help']",
+    'interrupt': "sys.argv[1:] = ['x']\n"
+                 "def run(args, ui): raise KeyboardInterrupt\n"
+                 "cli.run = run",
+}
+
+
+@pytest.mark.parametrize('case', CLOSED_PIPE_CASES)
+def test_closed_pipe_is_quiet_on_every_exit_path(case):
+    code = f"import sys, ds2_to_mp3 as cli\n{CLOSED_PIPE_CASES[case]}\ncli.main()"
+    reader, writer = os.pipe()
+    os.close(reader)
+    try:
+        result = subprocess.run([sys.executable, '-c', code], cwd=cli.script_dir,
+                                stdout=writer, stderr=subprocess.PIPE, timeout=120)
+    finally:
+        os.close(writer)
+
+    assert result.stderr == b''
+    if case == 'interrupt':
+        assert result.returncode == 130
