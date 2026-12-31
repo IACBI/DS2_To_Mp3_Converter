@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 DS2 Decoder Module — Core codec implementation
 ================================================
@@ -22,15 +21,17 @@ Dependencies: numpy, lameenc, mutagen
 """
 
 import math
+import os
 import secrets
 import stat
 import struct
-import wave
-import os
 import sys
-from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Any, Union
-from dataclasses import dataclass, field
+import wave
+from array import array
+from bisect import bisect_right
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -47,6 +48,9 @@ DS2_BLOCK_HEADER_SIZE = 6  # Per-block header bytes
 # Upper bound on decoded audio length. Frame counts come from untrusted block
 # headers, so this bounds decode work even when the payload is large enough.
 MAX_AUDIO_SECONDS = 12 * 3600
+
+# Called after each decoded frame with (frames done, total frames, int16 samples).
+FrameProgress = Callable[[int, int, np.ndarray], None]
 
 # --- SP Mode (Standard Play) constants ---
 SP_SAMPLE_RATE = 12000
@@ -87,6 +91,7 @@ QP_PITCH_GAIN_BITS = 6
 QP_GAIN_BITS = 6
 QP_PULSE_BITS = 3
 QP_PITCH_BITS_PER_SUBFRAME = 8
+QP_DEEMPHASIS = 0.1
 
 # =============================================================================
 # Quantization Tables (extracted from DssDecoder.dll via Ghidra)
@@ -286,52 +291,37 @@ class BitstreamReader:
     """
 
     def __init__(self, data: bytes) -> None:
-        self.data: bytes = data
-        self.word_index: int = 0  # Index of next 16-bit word to load
-        self.mask: int = 0        # Current bit mask within word (0 = need new word)
-        self.current_word: int = 0
-
-    def _load_next_word(self) -> None:
-        """Load the next 16-bit word in little-endian order."""
-        offset = self.word_index * 2
-        if offset + 1 < len(self.data):
-            # Little-endian: low byte first
-            self.current_word = self.data[offset] | (self.data[offset + 1] << 8)
-        else:
-            self.current_word = 0
-        self.word_index += 1
+        # An odd trailing byte cannot form a word and is ignored.
+        self._words = array('H', data[:len(data) & ~1])
+        if sys.byteorder == 'big':
+            self._words.byteswap()
+        self._next_word = 0
+        self._pending = 0        # Loaded bits that have not been returned yet
+        self._pending_count = 0
 
     def read_bits(self, n: int) -> int:
         """
         Read n bits from the bitstream, MSB first.
 
-        Returns an integer with the read bits right-aligned.
+        Returns an integer with the read bits right-aligned. Bits past the end
+        of the data read as zero.
         """
         if n <= 0:
             return 0
 
-        result = 0
-        result_mask = 1 << (n - 1)  # Start writing from MSB of result
+        pending = self._pending
+        count = self._pending_count
+        while count < n:
+            index = self._next_word
+            word = self._words[index] if index < len(self._words) else 0
+            self._next_word = index + 1
+            pending = (pending << 16) | word
+            count += 16
 
-        for _ in range(n):
-            # Advance to next bit position
-            if self.mask == 0:
-                # Need to load first word
-                self.mask = 0x8000
-                self._load_next_word()
-            else:
-                self.mask >>= 1
-                if self.mask == 0:
-                    # Word exhausted, load next
-                    self.mask = 0x8000
-                    self._load_next_word()
-
-            # Read current bit
-            if self.current_word & self.mask:
-                result |= result_mask
-            result_mask >>= 1
-
-        return result
+        count -= n
+        self._pending = pending & ((1 << count) - 1)
+        self._pending_count = count
+        return pending >> count
 
 
 # =============================================================================
@@ -527,19 +517,15 @@ def load_codebook(path: str, num_coeffs: int) -> List[np.ndarray]:
     return codebook
 
 
-def dequantize_reflection_coeffs(indices: List[int], codebook: List[np.ndarray],
-                                  num_coeffs: int) -> np.ndarray:
+def dequantize_reflection_coeffs(indices: Sequence[int], codebook: List[np.ndarray],
+                                 num_coeffs: int) -> List[float]:
     """Look up reflection coefficients from codebook indices."""
-    coeffs = np.zeros(num_coeffs, dtype=np.float64)
-    for i in range(num_coeffs):
-        idx = indices[i]
-        cb = codebook[i]
-        coeffs[i] = cb[min(idx, len(cb) - 1)]
-    return coeffs
+    return [float(codebook[i][min(indices[i], len(codebook[i]) - 1)])
+            for i in range(num_coeffs)]
 
 
-def lattice_synthesis(excitation: np.ndarray, coeffs: np.ndarray,
-                      state: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+def lattice_synthesis(excitation: Sequence[float], coeffs: Sequence[float],
+                      state: Sequence[float]) -> Tuple[List[float], List[float]]:
     """
     Normalized lattice synthesis filter.
 
@@ -551,29 +537,36 @@ def lattice_synthesis(excitation: np.ndarray, coeffs: np.ndarray,
       acc = acc - state[k] * coeffs[k]
       state[k+1] = coeffs[k] * acc + state[k]
 
+    This is the hot loop of the decoder. Every sample depends on the previous one,
+    so it cannot be vectorized, and plain floats are several times faster here than
+    indexing NumPy arrays element by element.
+
     Args:
         excitation: Input excitation signal (subframe_size samples)
         coeffs: Reflection coefficients (P values)
-        state: Persistent filter state (P values, modified in-place conceptually)
+        state: Filter state (P values, not modified)
 
     Returns:
         (output, new_state): Filtered output samples and updated state
     """
-    P = len(coeffs)
-    temp = state.copy()
-    output = np.zeros(len(excitation), dtype=np.float64)
+    last = len(coeffs) - 1
+    last_coeff = coeffs[last]
+    stages = [(k, coeffs[k]) for k in range(last - 1, -1, -1)]
+    temp = list(state)
+    output = []
 
-    for n in range(len(excitation)):
+    for sample in excitation:
         # Start with excitation minus last stage contribution
-        acc = excitation[n] - temp[P - 1] * coeffs[P - 1]
+        acc = sample - temp[last] * last_coeff
         # Process lattice stages from P-2 down to 0
-        for k in range(P - 2, -1, -1):
-            acc -= temp[k] * coeffs[k]
-            temp[k + 1] = coeffs[k] * acc + temp[k]
+        for k, coeff in stages:
+            value = temp[k]
+            acc -= value * coeff
+            temp[k + 1] = coeff * acc + value
         temp[0] = acc
-        output[n] = acc
+        output.append(acc)
 
-    return output, temp.copy()
+    return output, temp
 
 
 def decode_combined_pitch(combined: int, pitch_range: int, min_pitch: int,
@@ -614,6 +607,11 @@ def decode_combined_pitch(combined: int, pitch_range: int, min_pitch: int,
     return pitches
 
 
+@lru_cache(maxsize=None)
+def _binomial_column(n: int, i: int) -> Tuple[int, ...]:
+    return tuple(math.comb(v, i) for v in range(n))
+
+
 def decode_combinatorial_index(index: int, n: int, k: int) -> List[int]:
     """
     Decode a combinatorial number system index to k positions from {0..n-1}.
@@ -627,11 +625,11 @@ def decode_combinatorial_index(index: int, n: int, k: int) -> List[int]:
     positions = []
     remaining = index
     for i in range(k, 0, -1):
-        v = i - 1
-        while v + 1 < n and math.comb(v + 1, i) <= remaining:
-            v += 1
+        # Largest v with C(v, i) <= remaining
+        column = _binomial_column(n, i)
+        v = bisect_right(column, remaining) - 1
         positions.append(v)
-        remaining -= math.comb(v, i)
+        remaining -= column[v]
     return positions
 
 
@@ -645,11 +643,12 @@ class DS2Decoder:
 
     Usage:
         decoder = DS2Decoder()
-        pcm_samples = decoder.decode_file('recording.DS2')
-        # pcm_samples is a numpy int16 array at the native sample rate
+        samples, header = decoder.decode_file('recording.DS2')
+        # samples is a numpy int16 array at decoder.sample_rate
     """
 
-    def __init__(self, mode: str = 'sp', codebook_dir: Optional[str] = None) -> None:
+    def __init__(self, mode: str = 'sp', codebook_dir: Optional[str] = None,
+                 progress: Optional[FrameProgress] = None) -> None:
         """
         Initialize decoder for given mode.
 
@@ -657,11 +656,17 @@ class DS2Decoder:
             mode: 'sp' for Standard Play (12kHz) or 'qp' for Quality Play (16kHz)
             codebook_dir: Directory containing ds2_lsp_codebook.npz and
                           ds2_qp_codebook.npz files. Defaults to script directory.
+            progress: Optional callback invoked after each decoded frame
         """
-        self.mode = mode
-
         if codebook_dir is None:
             codebook_dir = os.path.dirname(os.path.abspath(__file__))
+        self.codebook_dir = codebook_dir
+        self.progress = progress
+        self._set_mode(mode)
+
+    def _set_mode(self, mode: str) -> None:
+        self.mode = mode
+        codebook_dir = self.codebook_dir
 
         if mode == 'sp':
             self.sample_rate = SP_SAMPLE_RATE
@@ -711,14 +716,15 @@ class DS2Decoder:
                 QP_NUM_COEFFS
             )
 
-        # Persistent decoder state (maintained across frames)
-        self.lattice_state = np.zeros(self.num_coeffs, dtype=np.float64)
-        self.pitch_memory = np.zeros(self.max_pitch + self.subframe_size, dtype=np.float64)
+        self.codebook_index_bits = math.ceil(math.log2(
+            math.comb(self.subframe_size, self.excitation_pulses)
+        ))
+        self.reset()
 
     def reset(self) -> None:
-        """Reset decoder state for a new file."""
-        self.lattice_state = np.zeros(self.num_coeffs, dtype=np.float64)
-        self.pitch_memory = np.zeros(self.max_pitch + self.subframe_size, dtype=np.float64)
+        """Reset the state that persists across frames."""
+        self.lattice_state = [0.0] * self.num_coeffs
+        self.pitch_memory = [0.0] * (self.max_pitch + self.subframe_size)
 
     def decode_file(self, ds2_path: str) -> Tuple[np.ndarray, DS2Header]:
         """
@@ -736,126 +742,100 @@ class DS2Decoder:
         # Switch mode if file doesn't match. demux_ds2 does not depend on the decoder
         # state, so its result is reused rather than demuxing (and warning) again.
         if detected_mode != self.mode:
-            self.__init__(detected_mode,
-                         os.path.dirname(os.path.abspath(__file__)))
+            self._set_mode(detected_mode)
 
         self.reset()
 
-        # Decode all frames
         if self.mode == 'qp':
-            all_samples = self._decode_qp_frames(frame_data, total_frames)
+            samples = self._decode_qp_frames(frame_data, total_frames)
         else:
-            all_samples = self._decode_sp_frames(frame_data, total_frames)
+            samples = self._decode_sp_frames(frame_data, total_frames)
 
-        samples_arr = np.asarray(all_samples, dtype=np.float64)
+        return samples, header
 
-        # QP mode: apply de-emphasis filter y[n] = x[n] + 0.1*y[n-1]
-        if self.mode == 'qp':
-            alpha = 0.1
-            for i in range(1, len(samples_arr)):
-                samples_arr[i] += alpha * samples_arr[i - 1]
+    def _read_subframe(self, reader: BitstreamReader) -> Tuple[int, int, int, List[int]]:
+        """Read (pitch gain index, codebook index, gain index, pulses) for one subframe."""
+        return (
+            reader.read_bits(self.pitch_gain_bits),
+            reader.read_bits(self.codebook_index_bits),
+            reader.read_bits(self.gain_bits),
+            [reader.read_bits(self.pulse_bits) for _ in range(self.excitation_pulses)],
+        )
 
-        # Convert to int16 via truncation (matching DLL's cvttsd2si instruction)
-        samples_16 = np.clip(samples_arr, -32768, 32767).astype(np.int16)
-
-        return samples_16, header
+    def _store_frame(self, out: np.ndarray, frame_index: int, total_frames: int,
+                     samples: Sequence[float]) -> None:
+        """Convert one frame to int16 in place and report progress."""
+        start = frame_index * self.samples_per_frame
+        frame_out = out[start:start + self.samples_per_frame]
+        # astype truncates toward zero, matching the DLL's cvttsd2si instruction
+        frame_out[:] = np.clip(np.array(samples, dtype=np.float64),
+                               -32768, 32767).astype(np.int16)
+        if self.progress is not None:
+            self.progress(frame_index + 1, total_frames, frame_out)
 
     def _decode_sp_frames(self, frame_packets: List[bytes],
                           total_frames: int) -> np.ndarray:
         """Decode SP frames from byte-swap demuxed packets."""
         # Preallocated once; frames are written in place. Failed frames stay silent.
-        out = np.empty(total_frames * self.samples_per_frame, dtype=np.float64)
-        cb_bits = math.ceil(math.log2(
-            math.comb(self.subframe_size, self.excitation_pulses)
-        ))
+        out = np.empty(total_frames * self.samples_per_frame, dtype=np.int16)
 
         for fi in range(total_frames):
-            frame_out = out[fi * self.samples_per_frame:(fi + 1) * self.samples_per_frame]
             try:
                 reader = BitstreamReader(frame_packets[fi])
-
-                # Read reflection coefficient indices
                 refl_indices = [reader.read_bits(b) for b in self.refl_bit_alloc]
+                subframes = [self._read_subframe(reader) for _ in range(self.num_subframes)]
 
-                # Read per-subframe parameters
-                subframe_data = []
-                for sf in range(self.num_subframes):
-                    pg_idx = reader.read_bits(self.pitch_gain_bits)
-                    cb_idx = reader.read_bits(cb_bits)
-                    gain_idx = reader.read_bits(self.gain_bits)
-                    pulses = [reader.read_bits(self.pulse_bits)
-                              for _ in range(self.excitation_pulses)]
-                    subframe_data.append({
-                        'pitch_gain_idx': pg_idx,
-                        'cb_index': cb_idx,
-                        'gain_idx': gain_idx,
-                        'pulses': pulses,
-                    })
-
-                # Read combined pitch (24 bits, at end of frame)
+                # The combined pitch (24 bits) sits at the end of the frame
                 combined_pitch = reader.read_bits(self.combined_pitch_bits)
-
-                # Decode speech
                 pitches = decode_combined_pitch(
                     combined_pitch, self.pitch_range, self.min_pitch,
                     self.pitch_delta_range, self.num_subframes
                 )
-                samples = self._synthesize_frame(refl_indices, subframe_data, pitches)
-                frame_out[:] = samples
-            except Exception as e:
-                # On frame error, output silence for this frame
-                frame_out[:] = 0.0
+                samples = self._synthesize_frame(refl_indices, subframes, pitches)
+            except Exception:
+                samples = [0.0] * self.samples_per_frame
+            self._store_frame(out, fi, total_frames, samples)
 
         return out
 
     def _decode_qp_frames(self, segments: List[Tuple[bytes, int]], total_frames: int) -> np.ndarray:
         """Decode QP frames from continuous bitstream segments."""
         # Preallocated once from the clamped per-segment counts; frames are written in place.
-        out = np.empty(sum(seg_frames for _, seg_frames in segments) * self.samples_per_frame,
-                       dtype=np.float64)
+        out = np.empty(total_frames * self.samples_per_frame, dtype=np.int16)
         frame_index = 0
-        cb_bits = math.ceil(math.log2(
-            math.comb(self.subframe_size, self.excitation_pulses)
-        ))
+        previous = 0.0  # De-emphasis state, carried across segments
 
         for stream, seg_frames in segments:
             reader = BitstreamReader(stream)
             # Reset codec state for each segment (e.g. after a recording pause)
             self.reset()
 
-            for fi in range(seg_frames):
-                frame_out = out[frame_index * self.samples_per_frame:
-                                (frame_index + 1) * self.samples_per_frame]
-                frame_index += 1
+            for _ in range(seg_frames):
                 try:
                     refl_indices = [reader.read_bits(b) for b in self.refl_bit_alloc]
-
-                    subframe_data = []
+                    subframes = []
                     pitches = []
-                    for sf in range(self.num_subframes):
-                        pitch_idx = reader.read_bits(8)
-                        pg_idx = reader.read_bits(self.pitch_gain_bits)
-                        cb_idx = reader.read_bits(cb_bits)
-                        gain_idx = reader.read_bits(self.gain_bits)
-                        pulses = [reader.read_bits(self.pulse_bits)
-                                  for _ in range(self.excitation_pulses)]
-                        pitches.append(pitch_idx + self.min_pitch)
-                        subframe_data.append({
-                            'pitch_gain_idx': pg_idx,
-                            'cb_index': cb_idx,
-                            'gain_idx': gain_idx,
-                            'pulses': pulses,
-                        })
+                    for _ in range(self.num_subframes):
+                        pitches.append(
+                            reader.read_bits(QP_PITCH_BITS_PER_SUBFRAME) + self.min_pitch)
+                        subframes.append(self._read_subframe(reader))
+                    samples = self._synthesize_frame(refl_indices, subframes, pitches)
+                except Exception:
+                    samples = [0.0] * self.samples_per_frame
 
-                    samples = self._synthesize_frame(refl_indices, subframe_data, pitches)
-                    frame_out[:] = samples
-                except Exception as e:
-                    frame_out[:] = 0.0
+                # De-emphasis filter: y[n] = x[n] + 0.1*y[n-1]
+                for i, sample in enumerate(samples):
+                    previous = sample + QP_DEEMPHASIS * previous
+                    samples[i] = previous
+
+                self._store_frame(out, frame_index, total_frames, samples)
+                frame_index += 1
 
         return out
 
     def _synthesize_frame(self, refl_indices: List[int],
-                          subframe_data: List[Dict], pitches: List[int]) -> np.ndarray:
+                          subframes: List[Tuple[int, int, int, List[int]]],
+                          pitches: List[int]) -> List[float]:
         """
         Synthesize one speech frame from decoded parameters.
 
@@ -869,37 +849,32 @@ class DS2Decoder:
         coeffs = dequantize_reflection_coeffs(
             refl_indices, self.codebook, self.num_coeffs
         )
+        size = self.subframe_size
 
-        all_output: List[np.ndarray] = []
-        for sf in range(self.num_subframes):
-            sd = subframe_data[sf]
-            pitch = pitches[sf]
-
+        frame: List[float] = []
+        for (pitch_gain_idx, cb_index, gain_idx, pulses), pitch in zip(subframes, pitches):
             # --- Adaptive excitation (pitch prediction) ---
-            gp = self.pitch_gain_table[sd['pitch_gain_idx']]
-            adaptive_exc = np.zeros(self.subframe_size, dtype=np.float64)
-            for i in range(self.subframe_size):
-                if pitch < self.subframe_size:
-                    # Pitch shorter than subframe: wrap within pitch period
-                    mem_idx = len(self.pitch_memory) - pitch + (i % pitch)
-                else:
-                    mem_idx = len(self.pitch_memory) - pitch + i
-                if 0 <= mem_idx < len(self.pitch_memory):
-                    adaptive_exc[i] = self.pitch_memory[mem_idx]
+            memory = self.pitch_memory
+            start = len(memory) - pitch
+            if pitch < size:
+                # Pitch shorter than subframe: repeat the last pitch period
+                adaptive = (memory[start:] * (size // pitch + 1))[:size]
+            else:
+                adaptive = memory[start:start + size]
+
+            pitch_gain = self.pitch_gain_table[pitch_gain_idx]
+            excitation = [pitch_gain * value for value in adaptive]
 
             # --- Fixed excitation (sparse pulse codebook) ---
-            gc = float(self.excitation_gain_table[sd['gain_idx']])
-            positions = decode_combinatorial_index(
-                sd['cb_index'], self.subframe_size, self.excitation_pulses
-            )
-            fixed_exc = np.zeros(self.subframe_size, dtype=np.float64)
-            for pi, pos in enumerate(positions):
-                if pos < self.subframe_size:
-                    amp = self.pulse_amp_table[sd['pulses'][pi]] * gc
-                    fixed_exc[pos] += amp
-
-            # --- Combine excitation ---
-            excitation = gp * adaptive_exc + fixed_exc
+            # Pulses are summed first: an out-of-range index can repeat a position,
+            # and adding them one by one to the excitation would round differently.
+            gain = float(self.excitation_gain_table[gain_idx])
+            fixed: Dict[int, float] = {}
+            for pos, pulse in zip(
+                    decode_combinatorial_index(cb_index, size, self.excitation_pulses), pulses):
+                fixed[pos] = fixed.get(pos, 0.0) + self.pulse_amp_table[pulse] * gain
+            for pos, amplitude in fixed.items():
+                excitation[pos] += amplitude
 
             # --- Lattice synthesis filter ---
             output, self.lattice_state = lattice_synthesis(
@@ -907,12 +882,11 @@ class DS2Decoder:
             )
 
             # --- Update pitch memory ---
-            self.pitch_memory = np.roll(self.pitch_memory, -self.subframe_size)
-            self.pitch_memory[-self.subframe_size:] = excitation
+            self.pitch_memory = memory[size:] + excitation
 
-            all_output.append(output)
+            frame += output
 
-        return np.concatenate(all_output)
+        return frame
 
 
 # =============================================================================
@@ -998,9 +972,19 @@ def write_wav(wav_path: str, samples: np.ndarray, sample_rate: int) -> None:
 # MP3 Encoding
 # =============================================================================
 
+# Bitrates (kbps) that MPEG-1 Layer III defines for the 44.1 kHz output.
+MP3_BITRATES = (32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)
+
+# lameenc sizes its output buffer as 1.25 bytes per input sample plus 7200. Upsampling
+# to 44.1 kHz can produce more than that, so one large encode() call fails (12 kHz input
+# at 128 kbps breaks after about 7 seconds). Small chunks stay inside the fixed part.
+_MP3_CHUNK_SAMPLES = 2048
+
+
 def encode_pcm_to_mp3(pcm_samples: np.ndarray, sample_rate: int,
-                       output_path: str, bitrate: int = 128,
-                       metadata: Optional[Dict[str, str]] = None) -> None:
+                      output_path: str, bitrate: int = 128,
+                      metadata: Optional[Dict[str, str]] = None,
+                      progress: Optional[Callable[[int, int], None]] = None) -> None:
     """
     Encode PCM samples to MP3 using lameenc.
     Uses 44.1kHz output for maximum compatibility.
@@ -1009,9 +993,13 @@ def encode_pcm_to_mp3(pcm_samples: np.ndarray, sample_rate: int,
         pcm_samples: int16 numpy array
         sample_rate: Input sample rate in Hz (12000 or 16000)
         output_path: Path for output MP3 file
-        bitrate: MP3 bitrate in kbps (default 128)
+        bitrate: MP3 bitrate in kbps, one of MP3_BITRATES (default 128)
         metadata: Optional dict with 'title', 'artist', 'date' keys
+        progress: Optional callback invoked with (samples done, total samples)
     """
+    if bitrate not in MP3_BITRATES:
+        raise ValueError(f"Unsupported MP3 bitrate: {bitrate} kbps")
+
     import lameenc
 
     encoder = lameenc.Encoder()
@@ -1020,11 +1008,16 @@ def encode_pcm_to_mp3(pcm_samples: np.ndarray, sample_rate: int,
     # Force 44.1kHz output for universal compatibility (resampling handled by LAME)
     encoder.set_out_sample_rate(44100)
     encoder.set_channels(1)
-    # encoder.set_mode(lameenc.Mono) # Some versions use this
     encoder.set_quality(2)  # 2 = high quality
 
-    # Encode PCM to MP3
-    mp3_data = encoder.encode(pcm_samples.tobytes())
+    total = len(pcm_samples)
+    mp3_data = bytearray()
+    # At least one call is needed even for empty audio: flush() fails without it.
+    for start in range(0, max(total, 1), _MP3_CHUNK_SAMPLES):
+        chunk = pcm_samples[start:start + _MP3_CHUNK_SAMPLES]
+        mp3_data += encoder.encode(chunk.tobytes())
+        if progress is not None:
+            progress(start + len(chunk), total)
     mp3_data += encoder.flush()
 
     # Tag and rename the temp file, not output_path, so a symlink there is replaced
@@ -1038,7 +1031,7 @@ def encode_pcm_to_mp3(pcm_samples: np.ndarray, sample_rate: int,
         if metadata:
             try:
                 from mutagen.mp3 import MP3
-                from mutagen.id3 import ID3, TIT2, TPE1, TDRC, TCOM
+                from mutagen.id3 import TDRC, TIT2, TPE1
 
                 audio = MP3(tmp_path)
                 if audio.tags is None:
@@ -1060,71 +1053,3 @@ def encode_pcm_to_mp3(pcm_samples: np.ndarray, sample_rate: int,
     except BaseException:
         _remove_quietly(tmp_path)
         raise
-
-
-def decode_ds2_to_wav(ds2_path: str, wav_path: str,
-                      codebook_dir: Optional[str] = None) -> Tuple[np.ndarray, DS2Header]:
-    """
-    Convenience function: decode DS2 to WAV file.
-
-    Returns (pcm_samples, header).
-    """
-    decoder = DS2Decoder(codebook_dir=codebook_dir)
-    samples, header = decoder.decode_file(ds2_path)
-
-    write_wav(wav_path, samples, decoder.sample_rate)
-
-    return samples, header
-
-
-def decode_ds2_to_mp3(ds2_path: str, mp3_path: str, bitrate: int = 128,
-                      codebook_dir: Optional[str] = None) -> DS2Header:
-    """
-    Convenience function: decode DS2 directly to MP3.
-
-    Returns the parsed DS2 header.
-    """
-    decoder = DS2Decoder(codebook_dir=codebook_dir)
-    samples, header = decoder.decode_file(ds2_path)
-
-    # Build metadata from header
-    metadata = {
-        'title': f"{header.device_model} - {header.file_id}",
-        'artist': header.author if header.author else header.device_model,
-        'date': header.creation_datetime,
-    }
-
-    encode_pcm_to_mp3(
-        samples, decoder.sample_rate, mp3_path,
-        bitrate=bitrate, metadata=metadata
-    )
-
-    duration = len(samples) / decoder.sample_rate
-    print(f"  Decoded: {header.total_frames} frames → {duration:.2f}s "
-          f"at {decoder.sample_rate}Hz → {mp3_path}")
-
-    return header
-
-
-# =============================================================================
-# CLI for standalone use
-# =============================================================================
-
-if __name__ == '__main__':
-    if len(sys.argv) < 2:
-        print("Usage: ds2_decoder.py <input.DS2> [output.mp3|output.wav]")
-        print("       Output format determined by extension (.mp3 or .wav)")
-        sys.exit(1)
-
-    ds2_path = sys.argv[1]
-    if len(sys.argv) > 2:
-        out_path = sys.argv[2]
-    else:
-        out_path = str(Path(ds2_path).with_suffix('.mp3'))
-
-    if out_path.lower().endswith('.wav'):
-        samples, header = decode_ds2_to_wav(ds2_path, out_path)
-    else:
-        header = decode_ds2_to_mp3(ds2_path, out_path)
-
-    print(f"Done: {out_path}")
