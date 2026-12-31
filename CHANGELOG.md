@@ -69,7 +69,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A long corrupt stretch could silence or distort the rest of a recording. The decoder
   now resets itself when its filter diverges, so the audio after the damage recovers.
 - An error while writing ID3 tags could leave a damaged MP3 in place of a good one.
-- A QP file that declares too many frames no longer gets an extra frame of made-up audio
+- A file that declares too many frames no longer gets an extra frame of made-up audio
   when its payload ends exactly on a frame boundary.
 - Two inputs in one batch that map to the same output name no longer overwrite each
   other. The second one is reported as failed.
